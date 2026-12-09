@@ -1,0 +1,317 @@
+#!/usr/bin/env bash
+# steam-art-fix — one tool for Steam library artwork and GOverlay covers, using SteamGridDB.
+#
+#   steam-art-fix key <API-KEY>          save your SteamGridDB key once (steamgriddb.com → Preferences → API)
+#   steam-art-fix                        maintenance: re-apply saved fixes, repair covers GOverlay can't show
+#   steam-art-fix add <AppID|name>...    replace a game's art (portrait, background, logo, wide) and remember it
+#   steam-art-fix remove <AppID|name>... undo everything for a game and forget it
+#   steam-art-fix list [text]            installed games with AppIDs and status
+#
+# Options:
+#   --only goverlay,portrait,hero,logo,wide   which pieces "add" touches (default: all)
+#                                             goverlay = GOverlay tile only, Steam left as it is
+#   --force      download fresh art even if some is already set
+#   --dry-run    show what would change, change nothing
+#
+# Needs: curl, file, and imagemagick or ffmpeg. Quit Steam before changes (the tool offers to do it).
+
+set -u
+CONF="${XDG_CONFIG_HOME:-$HOME/.config}/steam-art-fix"
+DATA="${XDG_DATA_HOME:-$HOME/.local/share}/steam-art-fix"
+if [ -z "${STEAM:-}" ]; then
+  for c in "$HOME/.local/share/Steam" "$HOME/.steam/steam" "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"; do
+    [ -d "$c/steamapps" ] && { STEAM=$(realpath "$c"); break; }
+  done
+  STEAM="${STEAM:-$HOME/.local/share/Steam}"
+fi
+if [[ "$STEAM/" == */.var/app/com.valvesoftware.Steam/* ]]; then STEAM_CMD=(flatpak run com.valvesoftware.Steam); else STEAM_CMD=(steam); fi
+KEYFILE="$CONF/key"
+LIST="$CONF/games.txt"          # lines: <AppID> <pieces>
+ALL_PIECES="goverlay,portrait,hero,logo,wide"
+mkdir -p "$CONF" "$DATA"; touch "$LIST"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
+
+GOV_CACHES=()
+for d in "$HOME/.cache/goverlay/covers" "$HOME/.var/app/io.github.benjamimgois.goverlay/cache/goverlay/covers"; do
+  [ -d "$d" ] && GOV_CACHES+=("$d")
+done
+
+# ---------- output ----------
+if [ -t 1 ]; then G=$'\e[32m'; R=$'\e[31m'; Y=$'\e[33m'; B=$'\e[1m'; N=$'\e[0m'; else G= R= Y= B= N=; fi
+ok()   { echo "   ${G}✓${N} $*"; }
+bad()  { echo "   ${R}✗${N} $*"; }
+note() { echo "   ${Y}•${N} $*"; }
+die()  { echo "${R}$*${N}" >&2; exit 1; }
+ask()  { [ -t 0 ] || return 1; local a; read -r -p "$1 [Y/n] " a; [[ -z "$a" || "$a" =~ ^[Yy] ]]; }
+
+# ---------- arguments ----------
+CMD=""; DRY=0; FORCE=0; ONLY=""; ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run) DRY=1 ;;
+    --force)   FORCE=1 ;;
+    --only)    ONLY="${2:-}"; shift ;;
+    -h|--help|help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) if [ -z "$CMD" ] && [[ "$1" =~ ^(key|add|remove|list|fix)$ ]]; then CMD="$1"; else ARGS+=("$1"); fi ;;
+  esac
+  shift
+done
+CMD="${CMD:-fix}"
+if [ -n "$ONLY" ]; then
+  for p in ${ONLY//,/ }; do [[ ",$ALL_PIECES," == *",$p,"* ]] || die "Unknown piece '$p'. Use: $ALL_PIECES"; done
+fi
+
+# ---------- Steam games ----------
+declare -A NAME
+load_games() {
+  local dirs=("$STEAM") vdf="$STEAM/steamapps/libraryfolders.vdf" d acf id n
+  [ -f "$vdf" ] && while IFS= read -r d; do dirs+=("$d"); done < <(grep '"path"' "$vdf" | cut -d'"' -f4)
+  for d in "${dirs[@]}"; do
+    for acf in "$d"/steamapps/appmanifest_*.acf; do
+      [ -e "$acf" ] || continue
+      id=${acf##*_}; id=${id%.acf}
+      n=$(grep -m1 '"name"' "$acf" | cut -d'"' -f4)
+      [[ "$n" =~ ^(Proton|Steam\ Linux\ Runtime|Steamworks\ Common|SteamVR) ]] && continue
+      NAME[$id]="$n"
+    done
+  done
+}
+label() { echo "$1${NAME[$1]:+ (${NAME[$1]})}"; }
+
+resolve() {   # AppID or part of a game name -> AppID
+  if [[ "$1" =~ ^[0-9]+$ ]]; then echo "$1"; return 0; fi
+  local id hits=()
+  for id in "${!NAME[@]}"; do [[ "${NAME[$id],,}" == *"${1,,}"* ]] && hits+=("$id"); done
+  if [ ${#hits[@]} -eq 1 ]; then echo "${hits[0]}"; return 0; fi
+  if [ ${#hits[@]} -eq 0 ]; then echo "No installed game matches '$1'." >&2
+  else echo "'$1' matches several games — use the AppID:" >&2; for id in "${hits[@]}"; do echo "   $id  ${NAME[$id]}" >&2; done; fi
+  return 1
+}
+
+saved_pieces() { awk -v id="$1" '$1==id {print $2}' "$LIST"; }
+remember() { grep -v "^$1 " "$LIST" > "$TMP/list"; echo "$1 $2" >> "$TMP/list"; sort -n "$TMP/list" > "$LIST"; }
+forget()   { grep -v "^$1 " "$LIST" > "$TMP/list"; cat "$TMP/list" > "$LIST"; }
+
+steam_grids() { local d; for d in "$STEAM"/userdata/*/config; do [ -d "$d" ] && { mkdir -p "$d/grid"; echo "$d/grid"; }; done; }
+librarycache() { echo "$STEAM/appcache/librarycache/$1/library_600x900.jpg"; }
+
+ensure_steam_closed() {
+  [ $DRY -eq 1 ] && return 0
+  pgrep -x steam >/dev/null || return 0
+  if ask "Steam is running and would undo some changes. Close it now?"; then
+    "${STEAM_CMD[@]}" -shutdown >/dev/null 2>&1 &
+    for _ in $(seq 30); do pgrep -x steam >/dev/null || break; sleep 1; done
+    pgrep -x steam >/dev/null && die "Steam didn't close. Quit it and run again."
+    RESTART=1
+  else
+    die "Quit Steam first, then run again."
+  fi
+}
+RESTART=0
+maybe_restart() { [ $RESTART -eq 1 ] && ask "Start Steam again?" && setsid -f "${STEAM_CMD[@]}" >/dev/null 2>&1; true; }
+
+# ---------- images ----------
+have_converter() { command -v magick >/dev/null || command -v ffmpeg >/dev/null; }
+to_portrait() {  # any image -> 600x900 baseline JPEG
+  if command -v magick >/dev/null; then magick "$1" -resize '600x900^' -gravity center -extent 600x900 -interlace none -quality 92 "$2"
+  else ffmpeg -y -loglevel error -i "$1" -vf "scale=600:900:force_original_aspect_ratio=increase,crop=600:900" -q:v 2 "$2"; fi
+}
+to_baseline() {  # same picture, plain JPEG that any viewer can read
+  if command -v magick >/dev/null; then magick "$1" -interlace none -quality 92 "$2"
+  else ffmpeg -y -loglevel error -i "$1" -q:v 2 "$2"; fi
+}
+to_png() { if command -v magick >/dev/null; then magick "$1" "$2"; else ffmpeg -y -loglevel error -i "$1" "$2"; fi; }
+
+unreadable_jpeg() {  # true if a .jpg is really another format or a progressive JPEG
+  local d; d=$(file -b "$1")
+  case "$d" in JPEG*progressive*) return 0 ;; JPEG*) return 1 ;; *) return 0 ;; esac
+}
+broken_cover() {   # GOverlay cache file that failed to download
+  ! file -b --mime-type "$1" | grep -q '^image/' || [ "$(stat -c%s "$1")" -lt 2048 ] || [ -e "$1.fallback" ]
+}
+
+sgdb() {  # $1 kind, $2 AppID, $3 output file -> prints extension (png/jpg) or fails
+  local q="types=static&nsfw=false&humor=false" path json url mime
+  case "$1" in
+    portrait) path="grids/steam/$2?dimensions=600x900&$q" ;;
+    wide)     path="grids/steam/$2?dimensions=920x430,460x215&$q" ;;
+    hero)     path="heroes/steam/$2?$q" ;;
+    logo)     path="logos/steam/$2?$q" ;;
+  esac
+  json=$(curl -fsS -H "Authorization: Bearer $KEY" "https://www.steamgriddb.com/api/v2/$path" 2>/dev/null) || return 2
+  url=$(printf '%s' "$json" | grep -o '"url":"[^"]*"' | head -1 | cut -d'"' -f4 | sed 's#\\/#/#g')
+  [ -n "$url" ] || return 1
+  curl -fsSL "$url" -o "$3.dl" || return 2
+  mime=$(file -b --mime-type "$3.dl")
+  case "$mime" in
+    image/png)  mv "$3.dl" "$3"; echo png ;;
+    image/jpeg) mv "$3.dl" "$3"; echo jpg ;;
+    image/*)    to_png "$3.dl" "$3" && rm -f "$3.dl" && echo png ;;
+    *) return 2 ;;
+  esac
+}
+
+KEY=""
+need_key() {
+  KEY="${SGDB_KEY:-$(cat "$KEYFILE" 2>/dev/null)}"
+  [ -n "$KEY" ] || die "No SteamGridDB key. Run: steam-art-fix key <your-key>"
+}
+
+# ---------- applying art ----------
+get_portrait() {  # cached SteamGridDB portrait for $1 (downloads if needed)
+  local p="$DATA/$1/portrait.jpg" ext
+  if [ -s "$p" ] && [ $FORCE -eq 0 ]; then echo "$p"; return 0; fi
+  [ $DRY -eq 1 ] && { echo "$p"; return 0; }
+  mkdir -p "$DATA/$1"
+  ext=$(sgdb portrait "$1" "$TMP/p") || return $?
+  to_portrait "$TMP/p" "$p" && echo "$p"
+}
+
+apply_goverlay() {  # $1 AppID, $2 portrait file
+  local c lc; lc=$(librarycache "$1")
+  for c in "${GOV_CACHES[@]}"; do
+    cmp -s "$2" "$c/$1.jpg" && [ ! -e "$c/$1.jpg.fallback" ] && continue
+    [ $DRY -eq 1 ] || { cp "$2" "$c/$1.jpg"; rm -f "$c/$1.jpg.fallback"; }
+    CHANGED+=("GOverlay cover")
+  done
+  if [ -d "${lc%/*}" ] && ! cmp -s "$2" "$lc"; then
+    [ $DRY -eq 1 ] || { [ -e "$lc" ] && [ ! -e "$lc.bak" ] && mv "$lc" "$lc.bak"; cp "$2" "$lc"; }
+    CHANGED+=("Steam cover file")
+  fi
+}
+
+apply_steam_piece() {  # $1 AppID, $2 kind (portrait/hero/logo/wide), $3 portrait file
+  local base src ext g grids
+  case "$2" in portrait) base="${1}p" ;; hero) base="${1}_hero" ;; logo) base="${1}_logo" ;; wide) base="$1" ;; esac
+  mapfile -t grids < <(steam_grids)
+  [ ${#grids[@]} -gt 0 ] || { bad "no Steam user folder found"; return; }
+  if [ $FORCE -eq 0 ] && { [ -e "${grids[0]}/$base.png" ] || [ -e "${grids[0]}/$base.jpg" ]; }; then return; fi
+  [ $FORCE -eq 0 ] && [ -e "$DATA/$1/$2.none" ] && return   # SteamGridDB had none last time
+  if [ "$2" = portrait ]; then src="$3"; ext=jpg
+  else
+    src=$(ls "$DATA/$1/$2".{png,jpg} 2>/dev/null | head -1)
+    if [ -z "$src" ] || [ $FORCE -eq 1 ]; then
+      [ $DRY -eq 1 ] && { CHANGED+=("Steam $2"); return; }
+      ext=$(sgdb "$2" "$1" "$TMP/$2"); case $? in 0) ;; 1) MISSING+=("$2"); mkdir -p "$DATA/$1"; touch "$DATA/$1/$2.none"; return ;; *) bad "$2: download failed"; return ;; esac
+      rm -f "$DATA/$1/$2".{png,jpg,none}; mkdir -p "$DATA/$1"; src="$DATA/$1/$2.$ext"; mv "$TMP/$2" "$src"
+    fi
+    ext=${src##*.}
+  fi
+  [ $DRY -eq 1 ] || for g in "${grids[@]}"; do rm -f "$g/$base".{png,jpg}; cp "$src" "$g/$base.$ext"; done
+  CHANGED+=("Steam $2")
+}
+
+apply() {  # $1 AppID, $2 pieces
+  local id=$1 pieces=",$2," portrait=""
+  CHANGED=(); MISSING=()
+  if [[ "$pieces" == *,goverlay,* || "$pieces" == *,portrait,* ]]; then
+    portrait=$(get_portrait "$id"); case $? in
+      0) ;;
+      1) bad "$(label "$id"): SteamGridDB has no portrait cover"; pieces=${pieces//,goverlay,/,}; pieces=${pieces//,portrait,/,}
+         [[ "$pieces" =~ [a-z] ]] || return 3 ;;
+      *) bad "$(label "$id"): download failed (key or network?)"; return 1 ;;
+    esac
+  fi
+  [[ "$pieces" == *,goverlay,* ]] && apply_goverlay "$id" "$portrait"
+  for k in portrait hero logo wide; do [[ "$pieces" == *,$k,* ]] && apply_steam_piece "$id" "$k" "$portrait"; done
+  if [ ${#CHANGED[@]} -gt 0 ]; then
+    ok "$(label "$id"): $( [ $DRY -eq 1 ] && echo 'would set' || echo 'set') $(IFS=,; echo "${CHANGED[*]}" | sed 's/,/, /g')"
+  else
+    note "$(label "$id"): already fine"
+  fi
+  [ ${#MISSING[@]} -gt 0 ] && note "   SteamGridDB has no ${MISSING[*]} for it"
+  return 0
+}
+
+# ---------- commands ----------
+case "$CMD" in
+key)
+  [ ${#ARGS[@]} -eq 1 ] || die "Usage: steam-art-fix key <your-SteamGridDB-key>"
+  printf '%s\n' "${ARGS[0]}" > "$KEYFILE"; chmod 600 "$KEYFILE"
+  echo "Key saved to $KEYFILE" ;;
+
+list)
+  load_games
+  filter="${ARGS[0]:-}"
+  printf "${B}%-9s %-48s %s${N}\n" "AppID" "Game" "Status"
+  for id in $(printf '%s\n' "${!NAME[@]}" | sort -n); do
+    [ -n "$filter" ] && [[ "${NAME[$id],,}" != *"${filter,,}"* ]] && continue
+    st=(); p=$(saved_pieces "$id"); [ -n "$p" ] && st+=("${G}fixed: ${p//,/ }${N}")
+    lc=$(librarycache "$id"); [ -e "$lc" ] && unreadable_jpeg "$lc" && st+=("${Y}GOverlay can't read Steam's cover${N}")
+    for c in "${GOV_CACHES[@]}"; do [ -e "$c/$id.jpg" ] && broken_cover "$c/$id.jpg" && st+=("${R}GOverlay cover broken${N}"); done
+    printf "%-9s %-48.48s %s\n" "$id" "${NAME[$id]}" "${st[*]:-}"
+  done ;;
+
+add)
+  [ ${#ARGS[@]} -gt 0 ] || die "Usage: steam-art-fix add <AppID|name>..."
+  have_converter || die "Install imagemagick or ffmpeg first."
+  need_key; load_games; ensure_steam_closed
+  for a in "${ARGS[@]}"; do
+    id=$(resolve "$a") || continue
+    pieces="${ONLY:-$ALL_PIECES}"
+    if [ -n "$ONLY" ] && old=$(saved_pieces "$id") && [ -n "$old" ]; then   # merge with what's saved
+      pieces=$(echo "$old,$ONLY" | tr ',' '\n' | awk 'NF && !s[$0]++' | paste -sd,)
+    fi
+    apply "$id" "$pieces" && [ $DRY -eq 0 ] && remember "$id" "$pieces"
+  done
+  maybe_restart ;;
+
+remove)
+  [ ${#ARGS[@]} -gt 0 ] || die "Usage: steam-art-fix remove <AppID|name>..."
+  load_games; ensure_steam_closed
+  for a in "${ARGS[@]}"; do
+    id=$(resolve "$a") || continue
+    [ $DRY -eq 1 ] && { ok "$(label "$id"): would remove its custom art"; continue; }
+    while read -r g; do rm -f "$g/${id}p".{png,jpg} "$g/${id}_hero".{png,jpg} "$g/${id}_logo".{png,jpg} "$g/$id".{png,jpg}; done < <(steam_grids)
+    lc=$(librarycache "$id"); [ -e "$lc.bak" ] && mv -f "$lc.bak" "$lc"
+    for c in "${GOV_CACHES[@]}"; do rm -f "$c/$id.jpg" "$c/$id.jpg.fallback"; done
+    rm -rf "${DATA:?}/$id"; forget "$id"
+    ok "$(label "$id"): back to Steam's own art"
+  done
+  maybe_restart ;;
+
+fix)
+  load_games
+  KEY="${SGDB_KEY:-$(cat "$KEYFILE" 2>/dev/null)}"
+  [ $DRY -eq 1 ] && echo "${B}Dry run — nothing will change.${N}"
+  have_converter || die "Install imagemagick or ffmpeg first."
+  ensure_steam_closed
+  echo "${B}Saved fixes${N}"
+  if [ -s "$LIST" ]; then
+    while read -r id pieces; do [ -n "$id" ] && apply "$id" "$pieces"; done < <(cat "$LIST")
+  else note "none yet — use: steam-art-fix add <AppID|name>"; fi
+
+  echo "${B}Steam covers GOverlay can't read${N}"
+  n=0
+  for id in "${!NAME[@]}"; do
+    [ -n "$(saved_pieces "$id")" ] && continue
+    lc=$(librarycache "$id"); [ -e "$lc" ] && unreadable_jpeg "$lc" || continue
+    n=$((n+1))
+    if [ $DRY -eq 1 ]; then ok "$(label "$id"): would re-save as plain JPEG"; continue; fi
+    if to_baseline "$lc" "$TMP/b.jpg"; then
+      [ -e "$lc.bak" ] || cp "$lc" "$lc.bak"; mv "$TMP/b.jpg" "$lc"
+      for c in "${GOV_CACHES[@]}"; do rm -f "$c/$id.jpg" "$c/$id.jpg.fallback"; done
+      ok "$(label "$id"): re-saved Steam's cover as plain JPEG"
+    else bad "$(label "$id"): couldn't convert $(file -b "$lc" | cut -d, -f1)"; fi
+  done
+  [ $n -eq 0 ] && note "none"
+
+  echo "${B}Broken GOverlay covers${N}"
+  n=0
+  for c in "${GOV_CACHES[@]}"; do
+    for f in "$c"/*.jpg; do
+      [ -e "$f" ] || continue; id=$(basename "$f" .jpg)
+      [[ "$id" =~ ^[0-9]+$ ]] && [ -z "$(saved_pieces "$id")" ] && broken_cover "$f" || continue
+      n=$((n+1))
+      if [ -n "$KEY" ]; then
+        apply "$id" goverlay; rc=$?
+        if [ $rc -eq 0 ]; then [ $DRY -eq 0 ] && remember "$id" goverlay
+        elif [ $rc -eq 3 ] && [ $DRY -eq 0 ]; then rm -f "$f" "$f.fallback"; note "   deleted the broken file so GOverlay shows its own icon"; fi
+      elif [ $DRY -eq 1 ]; then ok "$(label "$id"): would delete so GOverlay retries"
+      else rm -f "$f" "$f.fallback"; ok "$(label "$id"): deleted so GOverlay retries (save a key to fill it from SteamGridDB)"; fi
+    done
+  done
+  [ $n -eq 0 ] && note "none"
+  echo; echo "Done. In GOverlay: right-click the grid → Refresh game library."
+  maybe_restart ;;
+esac

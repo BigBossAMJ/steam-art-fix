@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Steam Art Fix
+GenericName=Game Artwork Fixer
+Comment=Fix missing Steam library art and GOverlay covers with SteamGridDB
+Exec=@EXEC@
+Icon=artfix
+Terminal=false
+Categories=Game;Utility;
+Keywords=steam;cover;artwork;grid;goverlay;steamgriddb;
+StartupWMClass=artfix
