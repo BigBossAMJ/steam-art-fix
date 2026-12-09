@@ -8,6 +8,24 @@ background instead, and the game's page has no logo. Tools that read Steam's cov
 [GOverlay](https://github.com/benjamimgois/goverlay), can show blank tiles. Steam Art Fix finds these
 games and gives them proper art. You pick the images, or let it choose the top-rated ones.
 
+## Screenshots
+
+**A game that needed fixing, now fixed.** Cover, background, logo and wide cover all come from SteamGridDB:
+
+![A fixed game](screenshots/fixed-game.png)
+
+**A game that already has good art from Steam.** Nothing to fix, so every piece shows "Steam's own":
+
+![Steam's own art](screenshots/steam-art.png)
+
+**SteamGridDB API key.** Add your free key and test it in Preferences:
+
+![API key](screenshots/api-key.png)
+
+**Steam detection.** Steam, its libraries and your games are found automatically:
+
+![Steam detection](screenshots/steam-detect.png)
+
 ## Features
 
 - **Library view** with every installed Steam game, across all your library drives
