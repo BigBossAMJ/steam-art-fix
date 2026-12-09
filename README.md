@@ -29,7 +29,8 @@ games and gives them proper art. You pick the images, or let it choose the top-r
 
 ## Install
 
-Download `Steam-Art-Fix-<version>.tar.gz` from the **Releases** page, then:
+Download `Steam-Art-Fix-<version>.tar.gz` from the
+[latest release](https://github.com/BigBossAMJ/steam-art-fix/releases/latest), then:
 
 ```sh
 tar xzf Steam-Art-Fix-*.tar.gz
@@ -39,8 +40,8 @@ bash steam-art-fix-app/install.sh
 Or from a clone of this repository:
 
 ```sh
-git clone <this repository's URL>
-cd <the cloned folder>
+git clone https://github.com/BigBossAMJ/steam-art-fix.git
+cd steam-art-fix
 bash install.sh
 ```
 
